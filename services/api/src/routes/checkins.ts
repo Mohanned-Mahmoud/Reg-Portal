@@ -59,7 +59,7 @@ router.post("/:eventId/check-ins", async (req, res, next) => {
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      const found = await client.query<{
+      type Guest = {
         id: string;
         name: string | null;
         email: string | null;
@@ -67,12 +67,25 @@ router.post("/:eventId/check-ins", async (req, res, next) => {
         checked_in_at: Date | null;
         scan_count: number | null;
         last_direction: string | null;
-      }>(
-        `SELECT id, name, email, ticket_type, checked_in_at, scan_count, last_direction
-         FROM ${names.schema}.${names.attendees} WHERE qr_token_hash=$1 FOR UPDATE`,
+      };
+      const selectGuest = `SELECT id, COALESCE(NULLIF(name,''), NULLIF(custom_fields->>'Name (English)',''), NULLIF(custom_fields->>'Full Name',''), NULLIF(custom_fields->>'Title Name (English)','')) AS name, email, ticket_type, checked_in_at, scan_count, last_direction
+         FROM ${names.schema}.${names.attendees}`;
+      const found = await client.query<Guest>(
+        `${selectGuest} WHERE qr_token_hash=$1 FOR UPDATE`,
         [tokenHash],
       );
-      const attendee = found.rows[0];
+      let attendee = found.rows[0];
+      if (!attendee) {
+        const aliases = `${names.schema}."badge_aliases_${event.id.replaceAll("-", "")}"`;
+        const exists = await client.query("SELECT to_regclass($1) IS NOT NULL AS present", [aliases]);
+        if (exists.rows[0]?.present) {
+          const old = await client.query<Guest>(
+            `${selectGuest} WHERE id=(SELECT attendee_id FROM ${aliases} WHERE token_hash=$1) FOR UPDATE`,
+            [tokenHash],
+          );
+          attendee = old.rows[0];
+        }
+      }
       if (!attendee) {
         await client.query("COMMIT");
         res.setHeader("Cache-Control", "private, no-store");
